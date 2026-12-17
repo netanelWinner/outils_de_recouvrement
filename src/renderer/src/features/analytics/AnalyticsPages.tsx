@@ -3,7 +3,7 @@ import { useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import { Bar, BarChart, CartesianGrid, Legend, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { FileDown, FileText, Mail, RefreshCw } from 'lucide-react'
+import { FileDown, FileSpreadsheet, FileText, Mail, RefreshCw } from 'lucide-react'
 import { api } from '@/lib/api'
 import { Alert, Button, Card, EmptyState, Field, HelpTip, Input, PageHeader, Spinner, Stat, Textarea, cx } from '@/components/ui'
 import { DateText, Money, StatusBadge } from '@/components/display'
@@ -11,6 +11,7 @@ import { useRun } from '@/components/feedback'
 import { formatMoney } from '@shared/money'
 import { addMonths, todayISO } from '@shared/dates'
 import { GRADE_INFO, type Grade } from '@shared/domain/scoring'
+import { PAYMENT_METHODS } from '@shared/constants'
 import { useWorkspace } from '../workspace'
 
 // Palette validée : série 1 bleu (probable), gris neutre pour le total dû (référence, non catégorielle)
@@ -297,6 +298,9 @@ export function ReportsPage() {
               }, `Rapport envoyé à ${settings.data?.reports.email_to ?? ''}.`)}>
                 Générer et envoyer à la direction
               </Button>
+              <Button icon={<FileSpreadsheet className="size-4" />} loading={busy} onClick={() => void run(() => api.reports.exportExcel(month), (f) => (f ? 'Fichier Excel des encaissements enregistré.' : null))}>
+                Détail des encaissements (Excel)
+              </Button>
             </div>
           </div>
           {d && (
@@ -368,6 +372,199 @@ export function ReportsPage() {
           {list.data?.length === 0 && <EmptyState icon={<FileText className="size-10" />} title="Aucun rapport pour l’instant" text="Le premier sera créé automatiquement au début du mois prochain, ou générez-le maintenant." />}
         </Card>
       </div>
+      {d && <CollectionsDetail d={d} />}
+      <SituationCard />
     </>
+  )
+}
+
+/** Situation globale : chaque entreprise avec tout ce qu'elle a payé et ce qu'elle doit encore. */
+function SituationCard() {
+  const navigate = useNavigate()
+  const { run, busy } = useRun()
+  const q = useQuery({ queryKey: ['reports', 'situation'], queryFn: () => api.reports.situation() })
+  const d = q.data
+  if (!d) return null
+  const th = 'px-3 py-2 text-right'
+  const cells = (r: typeof d.totals) => (
+    <>
+      <td className="px-3 text-right"><Money minor={r.billed_xaf} currency="XAF" /></td>
+      <td className="px-3 text-right">{r.credited_xaf ? <Money minor={r.credited_xaf} currency="XAF" /> : '—'}</td>
+      <td className="px-3 text-right"><Money minor={r.paid_xaf} currency="XAF" strong /></td>
+      <td className="px-3 text-right"><Money minor={r.outstanding_xaf} currency="XAF" strong /></td>
+      <td className="px-3 text-right">{r.overdue_xaf ? <Money minor={r.overdue_xaf} currency="XAF" className="text-red-700" /> : '—'}</td>
+    </>
+  )
+  return (
+    <Card
+      className="mt-5"
+      padded={false}
+      title="Situation par entreprise (depuis le début)"
+      actions={
+        <div className="flex gap-2">
+          <Button size="sm" icon={<FileDown className="size-3.5" />} loading={busy} onClick={() => void run(() => api.reports.situationPdf(), 'PDF de la situation créé.')}>
+            PDF
+          </Button>
+          <Button size="sm" icon={<FileSpreadsheet className="size-3.5" />} loading={busy} onClick={() => void run(() => api.reports.situationExcel(), (f) => (f ? 'Fichier Excel de la situation enregistré.' : null))}>
+            Excel
+          </Button>
+        </div>
+      }
+    >
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="border-b border-slate-200 bg-slate-50 text-left text-xs text-slate-500">
+            <tr>
+              <th className="px-3 py-2">Entreprise</th>
+              <th className={th}>Facturé</th>
+              <th className={th}>Avoirs</th>
+              <th className={th}>Payé</th>
+              <th className={th}>Reste dû</th>
+              <th className={th}>Dont en retard</th>
+            </tr>
+          </thead>
+          <tbody>
+            {d.rows.map((r) => (
+              <tr key={r.company_id} className="cursor-pointer border-b border-slate-100 hover:bg-slate-50" onClick={() => navigate(`/entreprises/${r.company_id}`)}>
+                <td className="px-3 py-2 font-medium">
+                  {r.company_name}
+                  {r.unallocated_xaf > 0 && <div className="text-xs font-normal text-amber-700">reçu non imputé : {formatMoney(r.unallocated_xaf, 'XAF')}</div>}
+                </td>
+                {cells(r)}
+              </tr>
+            ))}
+            <tr className="bg-slate-50 font-semibold">
+              <td className="px-3 py-2">Total</td>
+              {cells(d.totals)}
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </Card>
+  )
+}
+
+type ReportPreview = Awaited<ReturnType<typeof api.reports.compute>>
+
+/** Détail des encaissements du mois : qui a payé, combien, et ce qui reste dû. */
+function CollectionsDetail({ d }: { d: ReportPreview }) {
+  const navigate = useNavigate()
+  const [tab, setTab] = useState<'entreprises' | 'paiements'>('entreprises')
+  const rows = d.by_company ?? []
+  const payments = d.payments ?? []
+  const payers = rows.filter((r) => r.collected_xaf > 0)
+  const others = rows.filter((r) => r.collected_xaf === 0 && r.outstanding_xaf > 0)
+  const total = (list: typeof rows, k: 'collected_xaf' | 'billed_xaf' | 'outstanding_xaf' | 'overdue_xaf') => list.reduce((s, r) => s + r[k], 0)
+  const th = 'px-3 py-2 text-right'
+  const companyRows = (list: typeof rows, muted = false) =>
+    list.map((r) => (
+      <tr key={r.company_id} className="cursor-pointer border-b border-slate-100 hover:bg-slate-50" onClick={() => navigate(`/entreprises/${r.company_id}`)}>
+        <td className={cx('px-3 py-2 font-medium', muted && 'text-slate-600')}>{r.company_name}</td>
+        <td className="px-3 text-right tabular">{r.payments_count || '—'}</td>
+        <td className="px-3 text-right">{r.collected_xaf ? <Money minor={r.collected_xaf} currency="XAF" strong /> : <span className="text-slate-400">—</span>}</td>
+        <td className="px-3 text-right">{r.last_payment ? <DateText iso={r.last_payment} /> : '—'}</td>
+        <td className="px-3 text-right">{r.billed_xaf ? <Money minor={r.billed_xaf} currency="XAF" /> : '—'}</td>
+        <td className="px-3 text-right">{r.outstanding_xaf ? <Money minor={r.outstanding_xaf} currency="XAF" /> : <span className="text-emerald-700">Soldé</span>}</td>
+        <td className="px-3 text-right">{r.overdue_xaf ? <Money minor={r.overdue_xaf} currency="XAF" className="text-red-700" /> : '—'}</td>
+      </tr>
+    ))
+  const totalRow = (label: string, list: typeof rows, withPaid = true) => (
+    <tr className="border-b border-slate-200 bg-slate-50 font-semibold">
+      <td className="px-3 py-2">{label}</td>
+      <td className="px-3 text-right tabular">{withPaid ? list.reduce((s, r) => s + r.payments_count, 0) : '—'}</td>
+      <td className="px-3 text-right">{withPaid ? <Money minor={total(list, 'collected_xaf')} currency="XAF" /> : '—'}</td>
+      <td />
+      <td className="px-3 text-right"><Money minor={total(list, 'billed_xaf')} currency="XAF" /></td>
+      <td className="px-3 text-right"><Money minor={total(list, 'outstanding_xaf')} currency="XAF" /></td>
+      <td className="px-3 text-right"><Money minor={total(list, 'overdue_xaf')} currency="XAF" /></td>
+    </tr>
+  )
+
+  return (
+    <Card
+      className="mt-5"
+      padded={false}
+      title={<span>Détail des encaissements – <span className="capitalize">{d.label}</span></span>}
+      actions={
+        <div className="flex gap-1 rounded-lg bg-slate-100 p-0.5 text-xs">
+          {(['entreprises', 'paiements'] as const).map((t) => (
+            <button key={t} type="button" onClick={() => setTab(t)} className={cx('rounded-md px-3 py-1', tab === t ? 'bg-white font-semibold text-brand-800 shadow-sm' : 'text-slate-600')}>
+              {t === 'entreprises' ? `Par entreprise (${payers.length})` : `Paiements reçus (${payments.length})`}
+            </button>
+          ))}
+        </div>
+      }
+    >
+      <div className="overflow-x-auto">
+        {tab === 'entreprises' ? (
+          <table className="w-full text-sm">
+            <thead className="border-b border-slate-200 bg-slate-50 text-left text-xs text-slate-500">
+              <tr>
+                <th className="px-3 py-2">Entreprise</th>
+                <th className={th}>Paiements</th>
+                <th className={th}>Montant payé</th>
+                <th className={th}>Dernier paiement</th>
+                <th className={th}>Facturé sur le mois</th>
+                <th className={th}>Reste dû fin de mois</th>
+                <th className={th}>Dont en retard</th>
+              </tr>
+            </thead>
+            <tbody>
+              {payers.length ? (
+                <>
+                  {companyRows(payers)}
+                  {totalRow('Total des entreprises qui ont payé', payers)}
+                </>
+              ) : (
+                <tr><td colSpan={7} className="px-3 py-4 text-center text-slate-500">Aucun encaissement ce mois-ci.</td></tr>
+              )}
+              {others.length > 0 && (
+                <>
+                  <tr><td colSpan={7} className="px-3 pt-4 pb-1 text-xs font-semibold tracking-wide text-slate-500 uppercase">N’ont rien payé ce mois (reste dû)</td></tr>
+                  {companyRows(others, true)}
+                  {totalRow('Total des entreprises qui n’ont pas payé', others, false)}
+                </>
+              )}
+            </tbody>
+          </table>
+        ) : (
+          <table className="w-full text-sm">
+            <thead className="border-b border-slate-200 bg-slate-50 text-left text-xs text-slate-500">
+              <tr>
+                <th className="px-3 py-2">Date</th>
+                <th className="px-3">Entreprise</th>
+                <th className="px-3">Mode</th>
+                <th className="px-3">Référence</th>
+                <th className="px-3">Factures réglées</th>
+                <th className={th}>Montant</th>
+              </tr>
+            </thead>
+            <tbody>
+              {payments.map((p) => (
+                <tr key={p.id} className="border-b border-slate-100">
+                  <td className="px-3 py-2"><DateText iso={p.received_at} /></td>
+                  <td className="px-3 font-medium">{p.company_name}</td>
+                  <td className="px-3">{PAYMENT_METHODS[p.method] ?? p.method}{p.bank_name && <div className="text-xs text-slate-400">{p.bank_name}</div>}</td>
+                  <td className="px-3">{p.reference || '—'}</td>
+                  <td className="px-3 text-xs">
+                    {p.invoice_numbers || '—'}
+                    {p.unallocated_minor > 0 && <div className="text-amber-700">non imputé : {formatMoney(p.unallocated_minor, p.currency)}</div>}
+                  </td>
+                  <td className="px-3 text-right"><Money minor={p.amount_minor} currency={p.currency} strong /></td>
+                </tr>
+              ))}
+              {payments.length ? (
+                <tr className="bg-slate-50 font-semibold">
+                  <td className="px-3 py-2" colSpan={5}>Total encaissé (équivalent FCFA)</td>
+                  <td className="px-3 text-right"><Money minor={d.kpis.collected.xaf} currency="XAF" /></td>
+                </tr>
+              ) : (
+                <tr><td colSpan={6} className="px-3 py-4 text-center text-slate-500">Aucun paiement reçu ce mois-ci.</td></tr>
+              )}
+            </tbody>
+          </table>
+        )}
+      </div>
+    </Card>
   )
 }

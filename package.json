@@ -1,7 +1,7 @@
 {
   "name": "recouvrement",
   "productName": "Recouvrement",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "description": "Gestion du recouvrement des factures hospitalières",
   "author": "Recouvrement",
   "private": true,

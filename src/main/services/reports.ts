@@ -8,9 +8,9 @@ import { audit } from '../db/util'
 import { usdRate } from '../db/sql'
 import { AppError } from '../errors'
 import { ensureDir, paths } from '../paths'
-import { AGING_BUCKETS, CHANNELS, REJECTION_REASONS, type Channel, type Currency, type RejectionReason } from '@shared/constants'
-import { addDays, addMonths, formatDateLong, todayISO } from '@shared/dates'
-import { formatMoney, toXaf } from '@shared/money'
+import { AGING_BUCKETS, CHANNELS, PAYMENT_METHODS, REJECTION_REASONS, type Channel, type Currency, type PaymentMethod, type RejectionReason } from '@shared/constants'
+import { addDays, addMonths, formatDate, formatDateLong, todayISO } from '@shared/dates'
+import { formatMoney, fromMinor, toXaf } from '@shared/money'
 import { computeAging, type AgingTotals } from '@shared/domain/aging'
 import { computeDso } from '@shared/domain/kpi'
 import { GRADE_INFO, type Grade } from '@shared/domain/scoring'
@@ -18,6 +18,7 @@ import { getSettings, setSetting } from './settings'
 import { analytics } from './analytics'
 import { messaging } from './messaging'
 import { page, renderPdf, signatureBlock } from './pdf'
+import { addSheet, newWorkbook, saveWorkbook, toDate } from './excel'
 
 const MONTHS = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre', 'octobre', 'novembre', 'décembre']
 const esc = (s: unknown) => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -67,6 +68,84 @@ function collectedBetween(from: string, to: string): { count: number; xaf: numbe
     .prepare(`SELECT currency, count(*) AS n, SUM(amount_minor) AS total FROM payments WHERE deleted_at IS NULL AND received_at BETWEEN ? AND ? GROUP BY currency`)
     .all(from, to) as { currency: Currency; n: number; total: number }[]
   return { count: rows.reduce((s, r) => s + r.n, 0), xaf: sumXaf(rows) }
+}
+
+/** Détail des encaissements d'une période : chaque paiement reçu, avec les factures qu'il a réglées. */
+function paymentsDetail(from: string, to: string) {
+  const rate = usdRate()
+  const rows = db()
+    .prepare(`SELECT p.id, p.received_at, p.company_id, c.name AS company_name, p.method, p.reference, p.bank_name, p.amount_minor, p.currency,
+        (SELECT GROUP_CONCAT(i.number, ', ') FROM payment_allocations pa JOIN invoices i ON i.id = pa.invoice_id WHERE pa.payment_id = p.id) AS invoice_numbers,
+        COALESCE((SELECT SUM(pa.amount_minor) FROM payment_allocations pa WHERE pa.payment_id = p.id), 0) AS allocated_minor
+      FROM payments p JOIN companies c ON c.id = p.company_id
+      WHERE p.deleted_at IS NULL AND p.received_at BETWEEN ? AND ?
+      ORDER BY p.received_at, c.name, p.id`)
+    .all(from, to) as {
+    id: number
+    received_at: string
+    company_id: number
+    company_name: string
+    method: PaymentMethod
+    reference: string | null
+    bank_name: string | null
+    amount_minor: number
+    currency: Currency
+    invoice_numbers: string | null
+    allocated_minor: number
+  }[]
+  return rows.map((r) => ({ ...r, amount_xaf: toXaf(r.amount_minor, r.currency, rate), unallocated_minor: Math.max(0, r.amount_minor - r.allocated_minor) }))
+}
+
+/**
+ * Situation de chaque entreprise sur le mois : ce qu'elle a payé, ce qui lui a été facturé
+ * et ce qu'elle doit encore en fin de mois. Les entreprises qui ont payé viennent en premier.
+ */
+function collectionsByCompany(start: string, end: string, payments: ReturnType<typeof paymentsDetail>) {
+  // `end` = date de situation (fin du mois, ou aujourd'hui pour le mois en cours)
+  const rate = usdRate()
+  type Row = {
+    company_id: number
+    company_name: string
+    payments_count: number
+    collected_xaf: number
+    last_payment: string | null
+    billed_xaf: number
+    outstanding_xaf: number
+    overdue_xaf: number
+  }
+  const map = new Map<number, Row>()
+  const get = (id: number, name: string) => {
+    let r = map.get(id)
+    if (!r) map.set(id, (r = { company_id: id, company_name: name, payments_count: 0, collected_xaf: 0, last_payment: null, billed_xaf: 0, outstanding_xaf: 0, overdue_xaf: 0 }))
+    return r
+  }
+  for (const p of payments) {
+    const r = get(p.company_id, p.company_name)
+    r.payments_count++
+    r.collected_xaf += p.amount_xaf
+    if (!r.last_payment || p.received_at > r.last_payment) r.last_payment = p.received_at
+  }
+  const billed = db()
+    .prepare(`SELECT i.company_id, c.name AS company_name, i.currency, SUM(i.amount_minor) AS total FROM invoices i JOIN companies c ON c.id = i.company_id
+      WHERE i.deleted_at IS NULL AND i.kind = 'facture' AND i.workflow_status NOT IN ('brouillon','annulee') AND i.issue_date BETWEEN ? AND ?
+      GROUP BY i.company_id, i.currency`)
+    .all(start, end) as { company_id: number; company_name: string; currency: Currency; total: number }[]
+  for (const b of billed) get(b.company_id, b.company_name).billed_xaf += toXaf(b.total, b.currency, rate)
+  for (const b of balancesAsOf(end)) {
+    const r = get(b.companyId, b.companyName)
+    r.outstanding_xaf += b.balanceXaf
+    if (b.dueDate < end) r.overdue_xaf += b.balanceXaf
+  }
+  // Toutes les entreprises figurent au rapport, même celles qui sont à jour
+  const all = db().prepare('SELECT id, name FROM companies WHERE deleted_at IS NULL').all() as { id: number; name: string }[]
+  for (const c of all) get(c.id, c.name)
+  return [...map.values()].sort(
+    (a, b) =>
+      Number(b.collected_xaf > 0) - Number(a.collected_xaf > 0) ||
+      b.collected_xaf - a.collected_xaf ||
+      b.outstanding_xaf - a.outstanding_xaf ||
+      a.company_name.localeCompare(b.company_name, 'fr')
+  )
 }
 
 function coreKpis(month: string) {
@@ -152,6 +231,13 @@ function computeReport(month: string, comment: string | null = null) {
   if (promises.due) highlights.push(`Promesses de paiement arrivées à échéance : ${promises.kept ?? 0} tenue(s), ${promises.broken ?? 0} non tenue(s).`)
   if (litigationOpen) highlights.push(`${litigationOpen} dossier(s) en contentieux${litigationNew ? `, dont ${litigationNew} ouvert(s) ce mois` : ''}.`)
 
+  const payments = paymentsDetail(start, end)
+  const byCompany = collectionsByCompany(start, end, payments)
+  const payersCount = byCompany.filter((c) => c.collected_xaf > 0).length
+  const silentLate = byCompany.filter((c) => c.collected_xaf === 0 && c.overdue_xaf > 0).length
+  if (payersCount || silentLate)
+    highlights.splice(1, 0, `${payersCount} entreprise(s) ont payé ce mois${silentLate ? ` ; ${silentLate} entreprise(s) ayant des factures en retard n’ont rien versé` : ''}.`)
+
   const s = getSettings()
   return {
     month,
@@ -172,14 +258,124 @@ function computeReport(month: string, comment: string | null = null) {
     reliability,
     forecast,
     highlights,
-    comment
+    comment,
+    payments,
+    by_company: byCompany
   }
 }
 
 export type ReportData = ReturnType<typeof computeReport>
 
+/**
+ * Situation globale à ce jour : pour chaque entreprise, tout ce qui a été facturé, ce qui a été payé
+ * et ce qui reste dû, depuis le début. Montants en FCFA.
+ */
+function computeSituation(date = todayISO()) {
+  const rate = usdRate()
+  const companies = db().prepare('SELECT id, name, deleted_at FROM companies').all() as { id: number; name: string; deleted_at: string | null }[]
+  const map = new Map(companies.map((c) => [c.id, { company_id: c.id, company_name: c.name, deleted: c.deleted_at !== null, invoices_count: 0, billed_xaf: 0, credited_xaf: 0, paid_xaf: 0, outstanding_xaf: 0, overdue_xaf: 0, unallocated_xaf: 0 }]))
+
+  const invoices = db()
+    .prepare(`SELECT i.company_id, i.due_date, i.currency, i.amount_minor,
+        COALESCE((SELECT SUM(pa.amount_minor) FROM payment_allocations pa JOIN payments p ON p.id = pa.payment_id
+            WHERE pa.invoice_id = i.id AND p.deleted_at IS NULL AND p.received_at <= @d), 0) AS paid,
+        COALESCE((SELECT SUM(a.amount_minor) FROM invoices a WHERE a.corrects_invoice_id = i.id AND a.kind = 'avoir'
+            AND a.deleted_at IS NULL AND a.issue_date <= @d), 0) AS credited
+      FROM invoices i
+      WHERE i.deleted_at IS NULL AND i.kind = 'facture' AND i.workflow_status NOT IN ('brouillon','annulee')
+        AND COALESCE(i.deposit_date, i.issue_date) <= @d`)
+    .all({ d: date }) as { company_id: number; due_date: string; currency: Currency; amount_minor: number; paid: number; credited: number }[]
+  for (const i of invoices) {
+    const r = map.get(i.company_id)!
+    const balance = toXaf(Math.max(0, i.amount_minor - i.paid - i.credited), i.currency, rate)
+    r.invoices_count++
+    r.billed_xaf += toXaf(i.amount_minor, i.currency, rate)
+    r.credited_xaf += toXaf(i.credited, i.currency, rate)
+    r.paid_xaf += toXaf(i.paid, i.currency, rate)
+    r.outstanding_xaf += balance
+    if (i.due_date < date) r.overdue_xaf += balance
+  }
+  // Sommes reçues mais pas encore rattachées à une facture
+  for (const p of paymentsDetail('0000-01-01', date)) map.get(p.company_id)!.unallocated_xaf += toXaf(p.unallocated_minor, p.currency, rate)
+
+  // Toutes les entreprises actives, plus les entreprises supprimées qui ont encore un historique
+  const rows = [...map.values()]
+    .filter((r) => !r.deleted || r.invoices_count > 0 || r.unallocated_xaf > 0)
+    .sort((a, b) => b.outstanding_xaf - a.outstanding_xaf || a.company_name.localeCompare(b.company_name, 'fr'))
+  const sum = (k: 'invoices_count' | 'billed_xaf' | 'credited_xaf' | 'paid_xaf' | 'outstanding_xaf' | 'overdue_xaf' | 'unallocated_xaf') => rows.reduce((s, r) => s + r[k], 0)
+  return {
+    date,
+    rows,
+    totals: {
+      invoices_count: sum('invoices_count'),
+      billed_xaf: sum('billed_xaf'),
+      credited_xaf: sum('credited_xaf'),
+      paid_xaf: sum('paid_xaf'),
+      outstanding_xaf: sum('outstanding_xaf'),
+      overdue_xaf: sum('overdue_xaf'),
+      unallocated_xaf: sum('unallocated_xaf')
+    }
+  }
+}
+
 export const reports = {
   compute: computeReport,
+  situation: () => computeSituation(),
+
+  situationHtml(d: ReturnType<typeof computeSituation>): string {
+    const s = getSettings()
+    const line = (label: string, r: ReturnType<typeof computeSituation>['totals'], cls = '') => `<tr class="${cls}"><td>${label}</td><td class="num">${fcfa(r.billed_xaf)}</td>
+      <td class="num">${r.credited_xaf ? fcfa(r.credited_xaf) : '—'}</td><td class="num">${fcfa(r.paid_xaf)}</td><td class="num"><b>${fcfa(r.outstanding_xaf)}</b></td>
+      <td class="num">${r.overdue_xaf ? fcfa(r.overdue_xaf) : '—'}</td></tr>`
+    const body = `
+      <h1>Situation du recouvrement par entreprise</h1>
+      <div class="small">Arrêtée au ${formatDateLong(d.date)}, depuis le début · montants en FCFA</div>
+      <table><thead><tr><th>Entreprise</th><th class="num">Facturé</th><th class="num">Avoirs</th><th class="num">Payé</th><th class="num">Reste dû</th><th class="num">Dont en retard</th></tr></thead><tbody>
+        ${d.rows.map((r) => line(esc(r.company_name), r)).join('')}
+        ${line('Total', d.totals, 'total')}
+      </tbody></table>
+      ${d.totals.unallocated_xaf ? `<p class="small">Sommes reçues non encore rattachées à une facture (non déduites du reste dû) : ${d.rows.filter((r) => r.unallocated_xaf).map((r) => `${esc(r.company_name)} : ${fcfa(r.unallocated_xaf)}`).join(' · ')}</p>` : ''}
+      ${signatureBlock(s)}`
+    return page(s, body, { title: 'Situation par entreprise' })
+  },
+
+  async situationPdf() {
+    const d = computeSituation()
+    const pdf = await renderPdf(reports.situationHtml(d))
+    const file = join(ensureDir(reports.dir()), `Situation par entreprise ${d.date}.pdf`)
+    try {
+      writeFileSync(file, pdf)
+    } catch (e) {
+      if (/EBUSY|EPERM/.test(String(e))) throw new AppError('Le fichier est ouvert dans un lecteur PDF : fermez-le puis réessayez.')
+      throw e
+    }
+    audit('document', 'rapport', null, 'Situation par entreprise générée (PDF)')
+    if (!process.env.RECOUVREMENT_AUTOSAVE_DIR) await shell.openPath(file)
+    return file
+  },
+
+  async situationExcel() {
+    const d = computeSituation()
+    const wb = newWorkbook()
+    addSheet(
+      wb,
+      'Situation par entreprise',
+      [
+        { header: 'Entreprise', width: 32, value: (r) => r.company_name },
+        { header: 'Nb factures', width: 11, type: 'int', value: (r) => r.invoices_count },
+        { header: 'Facturé (FCFA)', width: 18, type: 'money', value: (r) => r.billed_xaf },
+        { header: 'Avoirs (FCFA)', width: 15, type: 'money', value: (r) => r.credited_xaf },
+        { header: 'Payé (FCFA)', width: 18, type: 'money', value: (r) => r.paid_xaf },
+        { header: 'Reste dû (FCFA)', width: 18, type: 'money', value: (r) => r.outstanding_xaf },
+        { header: 'Dont en retard (FCFA)', width: 18, type: 'money', value: (r) => r.overdue_xaf },
+        { header: 'Reçu non imputé (FCFA)', width: 18, type: 'money', value: (r) => r.unallocated_xaf }
+      ],
+      d.rows
+    )
+    const file = await saveWorkbook(wb, `Situation par entreprise ${d.date}`)
+    if (file) audit('document', 'rapport', null, 'Situation par entreprise exportée (Excel)')
+    return file
+  },
 
   html(d: ReportData): string {
     const s = getSettings()
@@ -219,6 +415,46 @@ export const reports = {
       const w = d.kpis.outstanding_end ? Math.round((v / d.kpis.outstanding_end) * 100) : 0
       return `<tr><td class="nw">${b.label}</td><td class="num">${fcfa(v)}</td><td style="width:45%"><div style="background:#2a78d6;height:9px;border-radius:0 4px 4px 0;width:${w}%"></div></td><td class="num">${w} %</td></tr>`
     }).join('')
+
+    // Détail des encaissements (absent des rapports enregistrés avant la 1.3.0)
+    type CompanyRow = ReportData['by_company'][number]
+    const byCompany: CompanyRow[] = d.by_company ?? []
+    const payments: ReportData['payments'] = d.payments ?? []
+    const payers = byCompany.filter((c) => c.collected_xaf > 0)
+    const others = byCompany.filter((c) => c.collected_xaf === 0 && c.outstanding_xaf > 0)
+    const sum = (rows: CompanyRow[], k: 'payments_count' | 'collected_xaf' | 'billed_xaf' | 'outstanding_xaf' | 'overdue_xaf') => rows.reduce((t, r) => t + r[k], 0)
+    const companyTable = (rows: CompanyRow[], withPaid: boolean) => `<table><thead><tr><th>Entreprise</th>${withPaid ? '<th class="num">Paiements</th><th class="num">Montant payé</th>' : ''}
+        <th class="num">Facturé sur le mois</th><th class="num">Reste dû fin de mois</th><th class="num">Dont en retard</th></tr></thead><tbody>
+        ${rows
+          .map(
+            (r) => `<tr><td>${esc(r.company_name)}</td>${withPaid ? `<td class="num">${r.payments_count}</td><td class="num"><b>${fcfa(r.collected_xaf)}</b></td>` : ''}
+          <td class="num">${r.billed_xaf ? fcfa(r.billed_xaf) : '—'}</td><td class="num">${r.outstanding_xaf ? fcfa(r.outstanding_xaf) : 'Soldé'}</td><td class="num">${r.overdue_xaf ? fcfa(r.overdue_xaf) : '—'}</td></tr>`
+          )
+          .join('')}
+        <tr class="total"><td>Total</td>${withPaid ? `<td class="num">${sum(rows, 'payments_count')}</td><td class="num">${fcfa(sum(rows, 'collected_xaf'))}</td>` : ''}
+          <td class="num">${fcfa(sum(rows, 'billed_xaf'))}</td><td class="num">${fcfa(sum(rows, 'outstanding_xaf'))}</td><td class="num">${fcfa(sum(rows, 'overdue_xaf'))}</td></tr>
+        </tbody></table>`
+    const paymentRows = payments
+      .map(
+        (p) => `<tr><td class="nw">${formatDate(p.received_at)}</td><td>${esc(p.company_name)}</td>
+        <td class="nw">${esc(PAYMENT_METHODS[p.method] ?? p.method)}${p.bank_name ? `<br><span class="small">${esc(p.bank_name)}</span>` : ''}</td>
+        <td>${esc(p.reference || '—')}</td>
+        <td>${esc(p.invoice_numbers || '—')}${p.unallocated_minor > 0 ? `<br><span class="small">non imputé : ${formatMoney(p.unallocated_minor, p.currency)}</span>` : ''}</td>
+        <td class="num"><b>${formatMoney(p.amount_minor, p.currency)}</b>${p.currency !== 'XAF' ? `<br><span class="small">≈ ${fcfa(p.amount_xaf)}</span>` : ''}</td></tr>`
+      )
+      .join('')
+    const detailSections = `
+      <h2 style="page-break-before: always">Encaissements du mois par entreprise</h2>
+      <div class="small">Entreprises ayant payé entre le ${formatDateLong(d.start)} et le ${formatDateLong(d.end)}, avec ce qu’elles doivent encore à la fin du mois.</div>
+      ${payers.length ? companyTable(payers, true) : '<p>Aucun encaissement ce mois-ci.</p>'}
+      ${others.length ? `<h2>Entreprises n’ayant rien payé ce mois (reste dû)</h2>${companyTable(others, false)}` : ''}
+      <h2>Détail des paiements reçus</h2>
+      ${
+        paymentRows
+          ? `<table><thead><tr><th>Date</th><th>Entreprise</th><th>Mode</th><th>Référence</th><th>Factures réglées</th><th class="num">Montant</th></tr></thead><tbody>${paymentRows}
+        <tr class="total"><td colspan="5">Total encaissé (${payments.length} paiement(s))</td><td class="num">${fcfa(d.kpis.collected.xaf)}</td></tr></tbody></table>`
+          : '<p>Aucun paiement reçu ce mois-ci.</p>'
+      }`
 
     const body = `
       <h1>Rapport mensuel de recouvrement – ${esc(d.label)}</h1>
@@ -266,6 +502,7 @@ export const reports = {
         <tr><td>Factures rejetées / redéposées</td><td class="num">${d.rejections.reduce((s, r) => s + r.n, 0)} / ${d.redeposited}</td></tr>
         <tr><td>Dossiers en contentieux (dont nouveaux)</td><td class="num">${d.litigation.open} (${d.litigation.new})</td></tr>
       </tbody></table>
+      ${detailSections}
       ${signatureBlock(s)}`
     return page(s, body, { title: `Rapport mensuel ${d.label}` })
   },
@@ -290,6 +527,46 @@ export const reports = {
     audit('document', 'rapport', null, `Rapport mensuel ${d.label} généré${opts.auto ? ' automatiquement' : ''}`)
     if (opts.open && !process.env.RECOUVREMENT_AUTOSAVE_DIR) await shell.openPath(file)
     return { path: file, label: d.label }
+  },
+
+  /** Export Excel détaillé du mois : encaissements par entreprise (avec restes dus) et liste des paiements. */
+  async exportExcel(month: string) {
+    const d = reports.compute(month)
+    const wb = newWorkbook()
+    addSheet(
+      wb,
+      'Par entreprise',
+      [
+        { header: 'Entreprise', width: 32, value: (r) => r.company_name },
+        { header: 'Nb paiements', width: 11, type: 'int', value: (r) => r.payments_count },
+        { header: 'Montant payé (FCFA)', width: 18, type: 'money', value: (r) => r.collected_xaf },
+        { header: 'Dernier paiement', width: 14, type: 'date', value: (r) => toDate(r.last_payment) },
+        { header: 'Facturé sur le mois (FCFA)', width: 18, type: 'money', value: (r) => r.billed_xaf },
+        { header: 'Reste dû fin de mois (FCFA)', width: 18, type: 'money', value: (r) => r.outstanding_xaf },
+        { header: 'Dont en retard (FCFA)', width: 18, type: 'money', value: (r) => r.overdue_xaf }
+      ],
+      d.by_company
+    )
+    addSheet(
+      wb,
+      'Paiements reçus',
+      [
+        { header: 'Date', width: 12, type: 'date', value: (r) => toDate(r.received_at) },
+        { header: 'Entreprise', width: 30, value: (r) => r.company_name },
+        { header: 'Mode', width: 11, value: (r) => PAYMENT_METHODS[r.method] ?? r.method },
+        { header: 'Référence', width: 18, value: (r) => r.reference },
+        { header: 'Banque', width: 16, value: (r) => r.bank_name },
+        { header: 'Montant', width: 15, type: 'money', currency: (r) => r.currency, value: (r) => fromMinor(r.amount_minor, r.currency) },
+        { header: 'Devise', width: 8, value: (r) => r.currency },
+        { header: 'Montant (FCFA)', width: 15, type: 'money', value: (r) => r.amount_xaf },
+        { header: 'Non imputé', width: 14, type: 'money', currency: (r) => r.currency, value: (r) => fromMinor(r.unallocated_minor, r.currency) },
+        { header: 'Factures réglées', width: 40, value: (r) => r.invoice_numbers }
+      ],
+      d.payments
+    )
+    const file = await saveWorkbook(wb, `Encaissements ${month}`)
+    if (file) audit('document', 'rapport', null, `Détail des encaissements de ${d.label} exporté`)
+    return file
   },
 
   dir() {

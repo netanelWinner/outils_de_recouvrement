@@ -13,6 +13,17 @@ export function compareVersions(a: string, b: string): number {
 
 export const CHANGELOG: { version: string; title: string; items: string[] }[] = [
   {
+    version: '1.3.0',
+    title: 'Rapport détaillé des encaissements',
+    items: [
+      'Le rapport mensuel liste désormais chaque entreprise qui a payé : nombre de paiements, montant payé, facturé du mois et reste dû en fin de mois.',
+      'Les entreprises qui n’ont rien payé alors qu’elles doivent encore apparaissent à part, avec leur retard.',
+      'Détail de chaque paiement reçu : date, mode, référence, factures réglées et montant.',
+      'Nouveau bouton « Détail des encaissements (Excel) » dans Rapports mensuels, et tableau consultable directement à l’écran.',
+      'Nouveau : « Situation par entreprise » (dans Rapports mensuels) – facturé, payé et reste dû de chaque entreprise depuis le début, en PDF ou Excel.'
+    ]
+  },
+  {
     version: '1.2.1',
     title: 'Affichage plus net',
     items: [

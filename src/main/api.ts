@@ -78,6 +78,10 @@ export const api = {
     list: reports.list,
     open: reports.open,
     email: reports.email,
+    exportExcel: reports.exportExcel,
+    situation: reports.situation,
+    situationPdf: reports.situationPdf,
+    situationExcel: reports.situationExcel,
     dir: reports.dir,
     chooseDir: reports.chooseDir
   },

@@ -52,9 +52,9 @@ interface Col<T> {
   currency?: (r: T) => Currency
 }
 
-const toDate = (iso: string | null | undefined) => (iso ? new Date(`${iso.slice(0, 10)}T00:00:00Z`) : null)
+export const toDate = (iso: string | null | undefined) => (iso ? new Date(`${iso.slice(0, 10)}T00:00:00Z`) : null)
 
-function addSheet<T>(wb: ExcelJS.Workbook, title: string, cols: Col<T>[], rows: T[]): void {
+export function addSheet<T>(wb: ExcelJS.Workbook, title: string, cols: Col<T>[], rows: T[]): void {
   const ws = wb.addWorksheet(title.slice(0, 31), { views: [{ state: 'frozen', ySplit: 1 }] })
   ws.columns = cols.map((c) => ({ header: c.header, width: c.width }))
   const head = ws.getRow(1)
@@ -75,7 +75,7 @@ function addSheet<T>(wb: ExcelJS.Workbook, title: string, cols: Col<T>[], rows: 
   ws.autoFilter = { from: { row: 1, column: 1 }, to: { row: 1, column: cols.length } }
 }
 
-async function saveWorkbook(wb: ExcelJS.Workbook, defaultName: string): Promise<string | null> {
+export async function saveWorkbook(wb: ExcelJS.Workbook, defaultName: string): Promise<string | null> {
   const auto = autoSavePath(`${defaultName}.xlsx`)
   if (auto) {
     await wb.xlsx.writeFile(auto)
@@ -95,7 +95,7 @@ async function saveWorkbook(wb: ExcelJS.Workbook, defaultName: string): Promise<
   return res.filePath
 }
 
-function newWorkbook(): ExcelJS.Workbook {
+export function newWorkbook(): ExcelJS.Workbook {
   const wb = new ExcelJS.Workbook()
   wb.creator = getSettings().signatory.name || 'Recouvrement'
   wb.created = new Date()
